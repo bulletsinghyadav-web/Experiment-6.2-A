@@ -1,0 +1,215 @@
+/*
+Single-file banking JWT demo
+File: banking-jwt-single-file.js
+
+This single file contains a complete Express app with:
+ - login (bcrypt)
+ - short-lived access tokens (JWT)
+ - rotating refresh tokens stored in-memory
+ - protected banking endpoints (view account, transfer)
+ - middleware for authentication and role-based authorization
+
+IMPORTANT: This is a demo. For production, use a persistent store (DB/Redis), HTTPS, secure cookies, and vault for secrets.
+
+PACKAGE.JSON (save as package.json):
+{
+  "name": "banking-jwt-single-file",
+  "version": "1.0.0",
+  "main": "banking-jwt-single-file.js",
+  "scripts": {
+    "start": "node banking-jwt-single-file.js",
+    "dev": "nodemon banking-jwt-single-file.js"
+  },
+  "dependencies": {
+    "bcrypt": "^5.1.0",
+    "dotenv": "^16.0.0",
+    "express": "^4.18.2",
+    "jsonwebtoken": "^9.0.0",
+    "uuid": "^9.0.0"
+  }
+}
+
+.EXAMPLE .env (create a .env file in the same folder):
+PORT=4000
+ACCESS_TOKEN_SECRET=replace_with_strong_random_secret_here
+REFRESH_TOKEN_SECRET=replace_with_another_strong_random_secret
+ACCESS_TOKEN_EXPIRES=15m
+REFRESH_TOKEN_EXPIRES=7d
+
+Run:
+1) npm install
+2) create .env with secrets
+3) node banking-jwt-single-file.js
+
+*/
+
+require('dotenv').config();
+const express = require('express');
+const bcrypt = require('bcrypt');
+const jwt = require('jsonwebtoken');
+const { v4: uuidv4 } = require('uuid');
+
+const app = express();
+app.use(express.json());
+
+// In-memory demo stores (replace with DB/Redis in production)
+const users = [];
+const refreshTokenStore = new Map(); // refreshToken -> { userId, jti, expiresAt }
+
+// create demo users
+(async () => {
+  const passwordHash = await bcrypt.hash('password123', 10);
+  users.push({
+    id: 'user-1',
+    username: 'alice',
+    passwordHash,
+    roles: ['customer'],
+    account: { id: 'acct-1001', balance: 5000.0 }
+  });
+
+  const adminHash = await bcrypt.hash('adminpass', 10);
+  users.push({
+    id: 'user-2',
+    username: 'admin',
+    passwordHash: adminHash,
+    roles: ['admin'],
+    account: { id: 'acct-9999', balance: 100000.0 }
+  });
+})();
+
+// Helpers
+function signAccessToken(user) {
+  const payload = { sub: user.id, username: user.username, roles: user.roles };
+  const opts = { expiresIn: process.env.ACCESS_TOKEN_EXPIRES || '15m' };
+  return jwt.sign(payload, process.env.ACCESS_TOKEN_SECRET, opts);
+}
+
+function signRefreshToken(user, jti) {
+  const payload = { sub: user.id, jti };
+  const opts = { expiresIn: process.env.REFRESH_TOKEN_EXPIRES || '7d' };
+  return jwt.sign(payload, process.env.REFRESH_TOKEN_SECRET, opts);
+}
+
+function storeRefreshToken(token, meta) {
+  refreshTokenStore.set(token, meta);
+}
+
+function revokeRefreshToken(token) {
+  refreshTokenStore.delete(token);
+}
+
+function isRefreshTokenValid(token, decoded) {
+  if (!refreshTokenStore.has(token)) return false;
+  const meta = refreshTokenStore.get(token);
+  if (meta.jti !== decoded.jti) return false;
+  return true;
+}
+
+// Middleware
+function authenticateToken(req, res, next) {
+  const authHeader = req.headers['authorization'];
+  const token = authHeader && authHeader.split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'access token required' });
+
+  jwt.verify(token, process.env.ACCESS_TOKEN_SECRET, (err, decoded) => {
+    if (err) return res.status(401).json({ error: 'invalid or expired access token' });
+    req.user = decoded;
+    next();
+  });
+}
+
+function authorizeRoles(requiredRoles = []) {
+  return (req, res, next) => {
+    if (!req.user) return res.status(401).json({ error: 'not authenticated' });
+    const roles = req.user.roles || [];
+    const ok = requiredRoles.some(r => roles.includes(r));
+    if (!ok) return res.status(403).json({ error: 'insufficient privileges' });
+    next();
+  };
+}
+
+// Routes
+app.get('/', (req, res) => res.json({ ok: true, time: new Date().toISOString() }));
+
+app.post('/auth/login', async (req, res) => {
+  const { username, password } = req.body;
+  if (!username || !password) return res.status(400).json({ error: 'username & password required' });
+
+  const user = users.find(u => u.username === username);
+  if (!user) return res.status(401).json({ error: 'invalid credentials' });
+
+  const ok = await bcrypt.compare(password, user.passwordHash);
+  if (!ok) return res.status(401).json({ error: 'invalid credentials' });
+
+  const accessToken = signAccessToken(user);
+  const jti = uuidv4();
+  const refreshToken = signRefreshToken(user, jti);
+  const decoded = jwt.decode(refreshToken);
+  storeRefreshToken(refreshToken, { userId: user.id, jti, expiresAt: decoded.exp * 1000 });
+
+  // In production, send refresh token in HttpOnly Secure cookie. For demo we return JSON.
+  res.json({ accessToken, refreshToken });
+});
+
+app.post('/auth/refresh', (req, res) => {
+  const { refreshToken } = req.body;
+  if (!refreshToken) return res.status(400).json({ error: 'refreshToken required' });
+
+  jwt.verify(refreshToken, process.env.REFRESH_TOKEN_SECRET, (err, decoded) => {
+    if (err) return res.status(401).json({ error: 'invalid refresh token' });
+
+    if (!isRefreshTokenValid(refreshToken, decoded)) return res.status(401).json({ error: 'refresh token revoked or not recognized' });
+
+    const user = users.find(u => u.id === decoded.sub);
+    if (!user) return res.status(401).json({ error: 'user not found' });
+
+    // revoke old
+    revokeRefreshToken(refreshToken);
+
+    // issue new pair
+    const accessToken = signAccessToken(user);
+    const newJti = uuidv4();
+    const newRefreshToken = signRefreshToken(user, newJti);
+    const newDecoded = jwt.decode(newRefreshToken);
+    storeRefreshToken(newRefreshToken, { userId: user.id, jti: newJti, expiresAt: newDecoded.exp * 1000 });
+
+    res.json({ accessToken, refreshToken: newRefreshToken });
+  });
+});
+
+app.post('/auth/logout', (req, res) => {
+  const { refreshToken } = req.body;
+  if (!refreshToken) return res.status(400).json({ error: 'refreshToken required' });
+  revokeRefreshToken(refreshToken);
+  res.json({ ok: true });
+});
+
+app.get('/bank/account', authenticateToken, (req, res) => {
+  const user = users.find(u => u.id === req.user.sub);
+  if (!user) return res.status(404).json({ error: 'user not found' });
+  res.json({ accountId: user.account.id, balance: user.account.balance, owner: user.username });
+});
+
+app.post('/bank/transfer', authenticateToken, authorizeRoles(['customer']), (req, res) => {
+  const { toAccountId, amount } = req.body;
+  if (!toAccountId || !amount || amount <= 0) return res.status(400).json({ error: 'invalid transfer params' });
+
+  const fromUser = users.find(u => u.id === req.user.sub);
+  const toUser = users.find(u => u.account.id === toAccountId);
+  if (!fromUser || !toUser) return res.status(404).json({ error: 'account not found' });
+
+  if (fromUser.account.balance < amount) return res.status(400).json({ error: 'insufficient funds' });
+
+  fromUser.account.balance -= amount;
+  toUser.account.balance += amount;
+
+  res.json({ ok: true, fromBalance: fromUser.account.balance, toBalance: toUser.account.balance });
+});
+
+app.get('/admin/users', authenticateToken, authorizeRoles(['admin']), (req, res) => {
+  const safeUsers = users.map(u => ({ id: u.id, username: u.username, roles: u.roles, accountId: u.account.id }));
+  res.json(safeUsers);
+});
+
+const PORT = process.env.PORT || 4000;
+app.listen(PORT, () => console.log(`Banking JWT demo running on port ${PORT}`));
